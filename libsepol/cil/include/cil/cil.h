@@ -39,11 +39,35 @@ extern "C" {
 struct cil_db;
 typedef struct cil_db cil_db_t;
 
+/*
+ * A module source passed to cil_module_sort().  The data is parsed only
+ * far enough to discover module declarations and the interfaces they use;
+ * it is not consumed or modified.
+ */
+struct cil_module_input {
+	const char *name;
+	const char *data;
+	size_t size;
+};
+
 extern void cil_db_init(cil_db_t **db);
 extern void cil_db_destroy(cil_db_t **db);
 
 extern int cil_add_file(cil_db_t *db, const char *name, const char *data,
 			size_t size);
+
+/*
+ * Order modules so that every module appears after the modules providing
+ * the interfaces it references.  Existing CIL module syntax is preserved:
+ * dependencies are inferred from qualified references (calls, in-statements,
+ * block inheritance, and other "module.symbol" references).
+ *
+ * On success *order is allocated and must be free()d by the caller.  On a
+ * dependency cycle SEPOL_ERR is returned and the modules in the cycle are
+ * reported through cil_log().
+ */
+extern int cil_module_sort(const struct cil_module_input *modules,
+			   size_t num_modules, size_t **order);
 
 extern int cil_compile(cil_db_t *db);
 extern int cil_build_policydb(cil_db_t *db, sepol_policydb_t **sepol_db);

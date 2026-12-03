@@ -2347,28 +2347,62 @@ int semanage_direct_get_serial(semanage_handle_t *sh)
 int semanage_load_files(semanage_handle_t *sh, cil_db_t *cildb,
 			char **filenames, int numfiles)
 {
-	int i, retval;
-	const char *filename;
-	struct file_contents contents = {};
+	int i, retval = -1;
+	size_t *order = NULL;
+	struct file_contents *contents = NULL;
+	struct cil_module_input *inputs = NULL;
+
+	if (numfiles <= 0) {
+		return 0;
+	}
+
+	contents = calloc(numfiles, sizeof(*contents));
+	inputs = calloc(numfiles, sizeof(*inputs));
+	if (contents == NULL || inputs == NULL) {
+		ERR(sh, "Error allocating space for module contents.");
+		goto cleanup;
+	}
 
 	for (i = 0; i < numfiles; i++) {
-		filename = filenames[i];
+		retval = map_compressed_file(sh, filenames[i], &contents[i]);
+		if (retval < 0) {
+			goto cleanup;
+		}
+		inputs[i].name = filenames[i];
+		inputs[i].data = contents[i].data;
+		inputs[i].size = contents[i].len;
+	}
 
-		retval = map_compressed_file(sh, filename, &contents);
-		if (retval < 0)
-			return -1;
+	retval = cil_module_sort(inputs, numfiles, &order);
+	if (retval != SEPOL_OK) {
+		ERR(sh, "Unable to determine module load order.");
+		goto cleanup;
+	}
 
-		retval = cil_add_file(cildb, filename, contents.data,
-				      contents.len);
-		unmap_compressed_file(&contents);
+	for (i = 0; i < numfiles; i++) {
+		const char *filename = filenames[order[i]];
+		struct file_contents *file = &contents[order[i]];
 
+		retval = cil_add_file(cildb, filename, file->data, file->len);
 		if (retval != SEPOL_OK) {
 			ERR(sh, "Error while reading from file %s.", filename);
-			return -1;
+			retval = -1;
+			goto cleanup;
 		}
 	}
 
-	return 0;
+	retval = 0;
+
+cleanup:
+	if (contents != NULL) {
+		for (i = 0; i < numfiles; i++) {
+			unmap_compressed_file(&contents[i]);
+		}
+	}
+	free(contents);
+	free(inputs);
+	free(order);
+	return retval;
 }
 
 /*

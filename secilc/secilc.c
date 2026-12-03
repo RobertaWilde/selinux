@@ -111,6 +111,10 @@ int main(int argc, char *argv[])
 	char *fc_buf = NULL;
 	size_t fc_size;
 	enum cil_log_level log_level = CIL_ERR;
+	struct cil_module_input *module_inputs = NULL;
+	size_t num_module_inputs = 0;
+	size_t *module_order = NULL;
+	size_t module_index;
 	static struct option long_opts[] = {
 		{ "help", no_argument, NULL, 'h' },
 		{ "verbose", no_argument, NULL, 'v' },
@@ -283,6 +287,13 @@ int main(int argc, char *argv[])
 		cil_set_attrs_expand_size(db, (unsigned)attrs_expand_size);
 	}
 
+	module_inputs = calloc((size_t)(argc - optind), sizeof(*module_inputs));
+	if (module_inputs == NULL) {
+		fprintf(stderr, "Out of memory\n");
+		rc = SEPOL_ERR;
+		goto exit;
+	}
+
 	for (i = optind; i < argc; i++) {
 		file = fopen(argv[i], "r");
 		if (!file) {
@@ -320,14 +331,39 @@ int main(int argc, char *argv[])
 		fclose(file);
 		file = NULL;
 
-		rc = cil_add_file(db, argv[i], buffer, file_size);
+		module_inputs[num_module_inputs].name = argv[i];
+		module_inputs[num_module_inputs].data = buffer;
+		module_inputs[num_module_inputs].size = file_size;
+		num_module_inputs++;
+		buffer = NULL;
+	}
+
+	rc = cil_module_sort(module_inputs, num_module_inputs, &module_order);
+	if (rc != SEPOL_OK) {
+		fprintf(stderr, "Failed to determine module load order\n");
+		goto exit;
+	}
+
+	if (log_level >= CIL_INFO) {
+		fprintf(stderr, "Module load order:");
+		for (module_index = 0; module_index < num_module_inputs;
+		     module_index++) {
+			fprintf(stderr, " %s",
+				module_inputs[module_order[module_index]].name);
+		}
+		fprintf(stderr, "\n");
+	}
+
+	for (module_index = 0; module_index < num_module_inputs; module_index++) {
+		size_t idx = module_order[module_index];
+
+		rc = cil_add_file(db, module_inputs[idx].name,
+				  module_inputs[idx].data, module_inputs[idx].size);
 		if (rc != SEPOL_OK) {
-			fprintf(stderr, "Failure adding %s\n", argv[i]);
+			fprintf(stderr, "Failure adding %s\n",
+				module_inputs[idx].name);
 			goto exit;
 		}
-
-		free(buffer);
-		buffer = NULL;
 	}
 
 	rc = cil_compile(db);
@@ -427,6 +463,11 @@ exit:
 		fclose(file);
 	}
 	free(buffer);
+	for (module_index = 0; module_index < num_module_inputs; module_index++) {
+		free((char *)module_inputs[module_index].data);
+	}
+	free(module_inputs);
+	free(module_order);
 	free(output);
 	free(filecontexts);
 	cil_db_destroy(&db);

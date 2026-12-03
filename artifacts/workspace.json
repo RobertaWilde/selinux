@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65658",
+  "B": "/home/dev/feedback/uid65658",
+  "sha": "c941acdc09d995ec70f63f4f0fe91934d29ee237",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "SELinuxProject",
+    "repo": "selinux",
+    "sha": "c941acdc09d995ec70f63f4f0fe91934d29ee237"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "selinux",
+    "cloneUrl": "https://github.com/RobertaWilde/selinux.git"
+  },
+  "at": "2026-12-03T01:48:15.556Z"
+}

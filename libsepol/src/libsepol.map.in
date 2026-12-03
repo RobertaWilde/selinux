@@ -3,6 +3,7 @@ LIBSEPOL_1.0 {
 	cil_add_file;
 	cil_db_destroy;
 	cil_db_init;
+	cil_module_sort;
 	cil_set_disable_dontaudit;
 	cil_set_disable_neverallow;
 	cil_set_handle_unknown;

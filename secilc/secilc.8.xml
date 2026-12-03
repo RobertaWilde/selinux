@@ -31,6 +31,7 @@
 
    <refsect1 id="description"><title>DESCRIPTION</title>
       <para><emphasis role="italic">secilc</emphasis> invokes the CIL compiler with the specified <emphasis role="italic">argument</emphasis>s to build a kernel binary policy. A <emphasis role="bold">file_contexts</emphasis> file will also be built as described in the <emphasis role="bold">FILE FORMAT</emphasis> section of <citerefentry><refentrytitle>file_contexts</refentrytitle><manvolnum>5</manvolnum></citerefentry>.</para>
+      <para>Input files are loaded in module dependency order. Dependencies are inferred from references to top-level blocks and macros, so existing CIL module files do not need dependency declarations. A circular module dependency is reported with the names of the modules in the cycle.</para>
    </refsect1>
 
    <refsect1 id="options"><title>OPTIONS</title>

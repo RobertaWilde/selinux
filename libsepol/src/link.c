@@ -2416,6 +2416,280 @@ static int prepare_base(link_state_t *state, uint32_t num_mod_decls)
 	return 0;
 }
 
+struct dependency_scan {
+	policydb_t *base;
+	policydb_t **mods;
+	size_t num_modules;
+	size_t source;
+	size_t symbol;
+	unsigned char *deps;
+	size_t *num_deps;
+};
+
+static void add_module_edge(struct dependency_scan *scan, size_t target)
+{
+	if (scan->source == target) {
+		return;
+	}
+	if (scan->deps[scan->source * scan->num_modules + target]) {
+		return;
+	}
+
+	scan->deps[scan->source * scan->num_modules + target] = 1;
+	scan->num_deps[scan->source]++;
+}
+
+static int module_requirement_callback(hashtab_key_t key,
+				       hashtab_datum_t datum, void *data)
+{
+	struct dependency_scan *scan = data;
+	scope_datum_t *scope = datum;
+	scope_datum_t *base_scope;
+	size_t i;
+
+	if (scope->scope != SCOPE_REQ) {
+		return 0;
+	}
+
+	base_scope = scan->base->scope[scan->symbol].table ?
+			     hashtab_search(
+				     scan->base->scope[scan->symbol].table,
+				     key) :
+			     NULL;
+	if (base_scope != NULL && base_scope->scope == SCOPE_DECL) {
+		return 0;
+	}
+
+	for (i = 0; i < scan->num_modules; i++) {
+		scope_datum_t *provider_scope;
+
+		if (i == scan->source ||
+		    scan->mods[i]->scope[scan->symbol].table == NULL) {
+			continue;
+		}
+
+		provider_scope = hashtab_search(
+			scan->mods[i]->scope[scan->symbol].table, key);
+		if (provider_scope != NULL &&
+		    provider_scope->scope == SCOPE_DECL) {
+			add_module_edge(scan, i);
+		}
+	}
+
+	return 0;
+}
+
+static int collect_module_dependencies(policydb_t *base, policydb_t **mods,
+				       size_t num_modules, unsigned char *deps,
+				       size_t *num_deps)
+{
+	size_t i, sym;
+
+	for (i = 0; i < num_modules; i++) {
+		for (sym = 0; sym < SYM_NUM; sym++) {
+			struct dependency_scan scan = {
+				.base = base,
+				.mods = mods,
+				.num_modules = num_modules,
+				.source = i,
+				.symbol = sym,
+				.deps = deps,
+				.num_deps = num_deps,
+			};
+
+			if (mods[i]->scope[sym].table == NULL) {
+				continue;
+			}
+			if (hashtab_map(mods[i]->scope[sym].table,
+					module_requirement_callback, &scan)) {
+				return -1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int find_module_cycle(size_t node, const unsigned char *deps,
+			     size_t num_modules, unsigned char *color,
+			     size_t *stack, size_t *stack_len, size_t *positions,
+			     size_t *cycle_start, size_t *cycle_len)
+{
+	size_t i;
+
+	color[node] = 1;
+	positions[node] = *stack_len;
+	stack[(*stack_len)++] = node;
+
+	for (i = 0; i < num_modules; i++) {
+		if (!deps[node * num_modules + i]) {
+			continue;
+		}
+		if (color[i] == 0) {
+			if (find_module_cycle(i, deps, num_modules, color, stack,
+					      stack_len, positions, cycle_start,
+					      cycle_len)) {
+				return 1;
+			}
+		} else if (color[i] == 1) {
+			*cycle_start = positions[i];
+			*cycle_len = *stack_len - positions[i];
+			return 1;
+		}
+	}
+
+	color[node] = 2;
+	(*stack_len)--;
+	return 0;
+}
+
+static const char *module_name(policydb_t *module)
+{
+	return module->name ? module->name : "unnamed module";
+}
+
+static void report_module_cycle(sepol_handle_t *handle, policydb_t **mods,
+				size_t cycle_start, size_t cycle_len,
+				size_t *stack)
+{
+	char *message = NULL;
+	size_t i;
+
+	for (i = 0; i < cycle_len; i++) {
+		size_t idx = stack[cycle_start + i];
+		char *next;
+
+		if (asprintf(&next, "%s%s%s", message ? message : "",
+			     i == 0 ? "" : " -> ", module_name(mods[idx])) < 0) {
+			free(message);
+			ERR(handle, "Circular module dependency detected (cycle)");
+			return;
+		}
+		free(message);
+		message = next;
+	}
+
+	{
+		size_t idx = stack[cycle_start];
+		char *next;
+
+		if (asprintf(&next, "%s -> %s", message,
+			     module_name(mods[idx])) < 0) {
+			free(message);
+			ERR(handle, "Circular module dependency detected (cycle)");
+			return;
+		}
+		free(message);
+		message = next;
+	}
+
+	ERR(handle, "Circular module dependency detected (cycle): %s", message);
+	free(message);
+}
+
+/*
+ * Build the module requirement graph and return a stable topological order.
+ * A module's global requirements point to the modules that declare those
+ * symbols.  Requirements satisfied by the base policy do not create edges.
+ */
+static int sort_modules_by_dependencies(sepol_handle_t *handle, policydb_t *base,
+					policydb_t **mods, size_t num_modules,
+					size_t **order)
+{
+	unsigned char *deps = NULL;
+	unsigned char *done = NULL;
+	size_t *num_deps = NULL;
+	size_t *sorted = NULL;
+	size_t i, j;
+
+	*order = NULL;
+	if (num_modules == 0) {
+		return 0;
+	}
+
+	deps = calloc(num_modules * num_modules, sizeof(*deps));
+	num_deps = calloc(num_modules, sizeof(*num_deps));
+	done = calloc(num_modules, sizeof(*done));
+	sorted = calloc(num_modules, sizeof(*sorted));
+	if (deps == NULL || num_deps == NULL || done == NULL || sorted == NULL) {
+		ERR(handle, "Out of memory!");
+		goto err;
+	}
+
+	if (collect_module_dependencies(base, mods, num_modules, deps,
+					num_deps)) {
+		goto err;
+	}
+
+	for (i = 0; i < num_modules; i++) {
+		size_t pick = num_modules;
+
+		for (j = 0; j < num_modules; j++) {
+			if (!done[j] && num_deps[j] == 0) {
+				pick = j;
+				break;
+			}
+		}
+
+		if (pick == num_modules) {
+			unsigned char *color =
+				calloc(num_modules, sizeof(*color));
+			size_t *positions =
+				calloc(num_modules, sizeof(*positions));
+			size_t *stack = calloc(num_modules, sizeof(*stack));
+			size_t stack_len = 0;
+			size_t cycle_start = 0;
+			size_t cycle_len = 0;
+
+			if (color == NULL || positions == NULL || stack == NULL) {
+				free(color);
+				free(positions);
+				free(stack);
+				ERR(handle, "Out of memory!");
+				goto err;
+			}
+
+			for (j = 0; j < num_modules; j++) {
+				if (!done[j] && color[j] == 0 &&
+				    find_module_cycle(j, deps, num_modules, color,
+						      stack, &stack_len,
+						      positions, &cycle_start,
+						      &cycle_len)) {
+					report_module_cycle(handle, mods, cycle_start,
+							    cycle_len, stack);
+					break;
+				}
+			}
+
+			free(color);
+			free(positions);
+			free(stack);
+			goto err;
+		}
+
+		sorted[i] = pick;
+		done[pick] = 1;
+		for (j = 0; j < num_modules; j++) {
+			if (!done[j] && deps[j * num_modules + pick]) {
+				num_deps[j]--;
+			}
+		}
+	}
+
+	free(deps);
+	free(num_deps);
+	free(done);
+	*order = sorted;
+	return 0;
+
+err:
+	free(deps);
+	free(num_deps);
+	free(done);
+	free(sorted);
+	return -1;
+}
+
 /* Link a set of modules into a base module. This process is somewhat
  * similar to an actual compiler: it requires a set of order dependent
  * steps.  The base and every module must have been indexed prior to
@@ -2426,6 +2700,7 @@ int link_modules(sepol_handle_t *handle, policydb_t *b, policydb_t **mods,
 {
 	int i, ret, retval = -1;
 	policy_module_t **modules = NULL;
+	size_t *module_order = NULL;
 	link_state_t state;
 	uint32_t num_mod_decls = 0;
 
@@ -2482,14 +2757,20 @@ int link_modules(sepol_handle_t *handle, policydb_t *b, policydb_t **mods,
 		}
 		num_mod_decls += modules[i]->num_decls;
 	}
+	if (sort_modules_by_dependencies(state.handle, b, mods, len,
+					 &module_order)) {
+		goto cleanup;
+	}
 	if (prepare_base(&state, num_mod_decls) == -1) {
 		goto cleanup;
 	}
 
 	/* copy and remap the module's data over to base */
 	for (i = 0; i < len; i++) {
-		state.cur = modules[i];
-		ret = copy_module(&state, modules[i]);
+		size_t idx = module_order[i];
+
+		state.cur = modules[idx];
+		ret = copy_module(&state, modules[idx]);
 		if (ret) {
 			retval = ret;
 			goto cleanup;
@@ -2517,6 +2798,7 @@ cleanup:
 		policy_module_destroy(modules[i]);
 	}
 	free(modules);
+	free(module_order);
 	free(state.decl_to_mod);
 	return retval;
 }
